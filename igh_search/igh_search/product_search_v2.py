@@ -1909,31 +1909,31 @@ def _documents_from_result(result):
     return [hit.get("document", {}) for hit in (result or {}).get("hits", [])]
 
 
+DOCUMENTS_BY_CODES_CHUNK = 150
+
+
 def get_documents_by_codes(item_codes, include_inactive=0):
-    item_codes = [code for code in item_codes if code]
+    item_codes = list(dict.fromkeys(code for code in item_codes if code))
     if not item_codes:
         return []
     client = create_typesense_client()
-    # Backtick-quote each code: ~3% of item codes contain characters the filter
-    # grammar treats as syntax — "(", ")", ",", ":", "&", "|", quotes — and a
-    # double-quoted list makes Typesense reject the whole query with a 400
-    # ("Could not parse the filter query"). That took out get_product_document
-    # and everything built on it (similar / alternatives / driver lookup) for
-    # those items.
-    joined_codes = ",".join(_backtick_quote(code) for code in item_codes)
-    filters = [f"item_code:=[{joined_codes}]"]
-    if not cint(include_inactive):
-        filters.append("is_active:=1")
-    response = client.collections[get_default_collection()].documents.search(
-        {
-            "q": "*",
-            "query_by": "searchable_text",
-            "filter_by": " && ".join(filters),
-            "per_page": len(item_codes),
-            "page": 1,
-        }
-    )
-    return [hit.get("document", {}) for hit in response.get("hits", [])]
+    # Codes are backtick-quoted in build_codes_search: ~3% contain filter syntax
+    # characters that otherwise make Typesense reject the whole query (400).
+    # POST in chunks: a single GET carrying every code exceeds the URI limit
+    # (HTTP 414) on large lists, and per_page is capped at 250.
+    documents = []
+    for start in range(0, len(item_codes), DOCUMENTS_BY_CODES_CHUNK):
+        chunk = item_codes[start : start + DOCUMENTS_BY_CODES_CHUNK]
+        search = build_codes_search(chunk, include_inactive=include_inactive)
+        response = client.multi_search.perform({"searches": [search]}, {})
+        results = response.get("results") or []
+        # multi_search answers HTTP 200 even when a search fails; raise so a
+        # failure is never mistaken for "not indexed".
+        if len(results) != 1 or "hits" not in results[0]:
+            error = (results[0] if results else {}).get("error") or "missing search result"
+            raise RuntimeError(f"Typesense code lookup failed: {error}")
+        documents.extend(_documents_from_result(results[0]))
+    return documents
 
 
 def get_product_document(item_code, include_inactive=0):
